@@ -1,0 +1,133 @@
+{
+  "name": "pl_olist_incremental_daily",
+  "comment": "Olist E-Commerce Pipeline — Bronze → Silver → Gold | Daily Batch",
+  "properties": {
+    "description": "Incremental ingestion of Olist data. Focus: Sales & Revenue + Customer Reviews & Satisfaction.",
+    "parameters": {
+      "source_base":  { "type": "string" },
+      "bronze_base":  { "type": "string" },
+      "silver_base":  { "type": "string" },
+      "gold_base":    { "type": "string" },
+      "load_mode":    { "type": "string", "defaultValue": "incremental" }
+    },
+    "activities": [
+
+      {
+        "name": "act_bronze_ingestion",
+        "type": "DatabricksNotebook",
+        "description": "Ingest all 7 Olist sources to Bronze. Watermark-based for orders/reviews/items.",
+        "policy": { "timeout": "0.01:00:00", "retry": 3, "retryIntervalInSeconds": 120 },
+        "typeProperties": {
+          "notebookPath": "/olist_pipeline/01_bronze_ingestion",
+          "baseParameters": {
+            "batch_id":    { "value": "@pipeline().RunId", "type": "Expression" },
+            "source_base": { "value": "@pipeline().parameters.source_base", "type": "Expression" },
+            "bronze_base": { "value": "@pipeline().parameters.bronze_base", "type": "Expression" },
+            "load_mode":   { "value": "@pipeline().parameters.load_mode",   "type": "Expression" }
+          }
+        }
+      },
+
+      {
+        "name": "act_silver_transactions",
+        "type": "DatabricksNotebook",
+        "description": "Silver: Orders + Items + Payments — DQ, dedup, type casting, derived cols.",
+        "dependsOn": [{ "activity": "act_bronze_ingestion", "dependencyConditions": ["Succeeded"] }],
+        "policy": { "timeout": "0.00:30:00", "retry": 2, "retryIntervalInSeconds": 60 },
+        "typeProperties": {
+          "notebookPath": "/olist_pipeline/02a_silver_transactions",
+          "baseParameters": {
+            "batch_id":    { "value": "@pipeline().RunId", "type": "Expression" },
+            "bronze_base": { "value": "@pipeline().parameters.bronze_base", "type": "Expression" },
+            "silver_base": { "value": "@pipeline().parameters.silver_base", "type": "Expression" }
+          }
+        }
+      },
+
+      {
+        "name": "act_silver_reviews_products_sellers",
+        "type": "DatabricksNotebook",
+        "description": "Silver: Reviews (dedup 814 dupes) + Products (impute nulls) + Sellers (standardize).",
+        "dependsOn": [{ "activity": "act_bronze_ingestion", "dependencyConditions": ["Succeeded"] }],
+        "policy": { "timeout": "0.00:30:00", "retry": 2, "retryIntervalInSeconds": 60 },
+        "typeProperties": {
+          "notebookPath": "/olist_pipeline/02b_silver_reviews_products_sellers",
+          "baseParameters": {
+            "batch_id":    { "value": "@pipeline().RunId", "type": "Expression" },
+            "bronze_base": { "value": "@pipeline().parameters.bronze_base", "type": "Expression" },
+            "silver_base": { "value": "@pipeline().parameters.silver_base", "type": "Expression" }
+          }
+        }
+      },
+
+      {
+        "name": "act_gold_facts",
+        "type": "DatabricksNotebook",
+        "description": "Gold: fact_sales + fact_reviews via Delta MERGE. Both Silver branches must complete.",
+        "dependsOn": [
+          { "activity": "act_silver_transactions",           "dependencyConditions": ["Succeeded"] },
+          { "activity": "act_silver_reviews_products_sellers", "dependencyConditions": ["Succeeded"] }
+        ],
+        "policy": { "timeout": "0.00:30:00", "retry": 2, "retryIntervalInSeconds": 60 },
+        "typeProperties": {
+          "notebookPath": "/olist_pipeline/03_gold_merge",
+          "baseParameters": {
+            "batch_id":    { "value": "@pipeline().RunId", "type": "Expression" },
+            "silver_base": { "value": "@pipeline().parameters.silver_base", "type": "Expression" },
+            "gold_base":   { "value": "@pipeline().parameters.gold_base",   "type": "Expression" }
+          }
+        }
+      },
+
+      {
+        "name": "act_gold_aggregations",
+        "type": "DatabricksNotebook",
+        "description": "Gold agg tables: monthly_revenue, category_performance, review_satisfaction, seller_scorecard.",
+        "dependsOn": [{ "activity": "act_gold_facts", "dependencyConditions": ["Succeeded"] }],
+        "policy": { "timeout": "0.00:20:00", "retry": 1, "retryIntervalInSeconds": 60 },
+        "typeProperties": {
+          "notebookPath": "/olist_pipeline/04_gold_aggregations",
+          "baseParameters": {
+            "gold_base": { "value": "@pipeline().parameters.gold_base", "type": "Expression" }
+          }
+        }
+      },
+
+      {
+        "name": "act_alert_on_failure",
+        "type": "WebActivity",
+        "description": "Teams/Logic App alert on any stage failure.",
+        "dependsOn": [
+          { "activity": "act_bronze_ingestion",               "dependencyConditions": ["Failed"] },
+          { "activity": "act_silver_transactions",            "dependencyConditions": ["Failed"] },
+          { "activity": "act_silver_reviews_products_sellers","dependencyConditions": ["Failed"] },
+          { "activity": "act_gold_facts",                     "dependencyConditions": ["Failed"] },
+          { "activity": "act_gold_aggregations",              "dependencyConditions": ["Failed"] }
+        ],
+        "typeProperties": {
+          "url":    "<TEAMS_WEBHOOK_OR_LOGIC_APP_URL>",
+          "method": "POST",
+          "body": {
+            "value": "@concat('{\"pipeline\":\"pl_olist_incremental_daily\",\"runId\":\"', pipeline().RunId, '\",\"status\":\"FAILED\",\"time\":\"', utcnow(), '\"}')",
+            "type": "Expression"
+          }
+        }
+      }
+
+    ],
+
+    "triggers": [{
+      "name": "trg_olist_daily_midnight",
+      "type": "ScheduleTrigger",
+      "typeProperties": {
+        "recurrence": {
+          "frequency": "Day",
+          "interval":  1,
+          "startTime": "2024-01-01T00:00:00Z",
+          "timeZone":  "UTC",
+          "schedule":  { "hours": [0], "minutes": [30] }
+        }
+      }
+    }]
+  }
+}
